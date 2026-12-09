@@ -1,24 +1,16 @@
 from __future__ import annotations
 
-import math
-from collections.abc import Sequence
 from typing import Any
 
-Point2D = Sequence[float]
-
-
-def _validate_point(point: Point2D, name: str) -> tuple[float, float]:
-    """Validate and extract finite (x, y) coordinates from a landmark point."""
-    try:
-        x = float(point[0])
-        y = float(point[1])
-    except (TypeError, IndexError, ValueError) as exc:
-        raise ValueError(f"{name} must contain at least two numeric coordinates.") from exc
-
-    if not (math.isfinite(x) and math.isfinite(y)):
-        raise ValueError(f"{name} coordinates must be finite numbers, got ({x}, {y}).")
-
-    return (x, y)
+from pose_geometry import (
+    Point2D,
+    calculate_angle as _calculate_angle,
+    calculate_torso_lean as _calculate_torso_lean,
+    evaluate_joint_triplet,
+    smooth_ema,
+    validate_point as _validate_point,
+    validate_tracker_params,
+)
 
 
 class SquatTracker:
@@ -39,22 +31,22 @@ class SquatTracker:
         min_hold_frames: int = 1,
         smoothing_alpha: float | None = None,
     ) -> None:
-        if not (0.0 < down_angle_threshold < up_angle_threshold < 180.0):
-            raise ValueError(
-                "Thresholds must satisfy 0 < down_angle_threshold < up_angle_threshold < 180."
-            )
+        validate_tracker_params(
+            low_threshold=down_angle_threshold,
+            high_threshold=up_angle_threshold,
+            asymmetry_threshold=asymmetry_threshold,
+            min_hold_frames=min_hold_frames,
+            smoothing_alpha=smoothing_alpha,
+        )
         if not (0.0 < lean_angle_threshold < 180.0):
             raise ValueError("lean_angle_threshold must be strictly between 0 and 180.")
-        if asymmetry_threshold <= 0.0:
-            raise ValueError("asymmetry_threshold must be positive.")
-        if min_hold_frames < 1:
-            raise ValueError("min_hold_frames must be at least 1.")
-        if smoothing_alpha is not None and not (0.0 < smoothing_alpha <= 1.0):
-            raise ValueError("smoothing_alpha must be in (0, 1] when provided.")
 
         self.down_angle_threshold = float(down_angle_threshold)
         self.up_angle_threshold = float(up_angle_threshold)
-        self.shallow_threshold = min(self.up_angle_threshold - 10.0, self.up_angle_threshold * 0.94)
+        self.shallow_threshold = max(
+            self.down_angle_threshold,
+            min(self.up_angle_threshold - 10.0, self.up_angle_threshold * 0.94),
+        )
         self.lean_angle_threshold = float(lean_angle_threshold)
         self.asymmetry_threshold = float(asymmetry_threshold)
         self.min_hold_frames = int(min_hold_frames)
@@ -101,19 +93,7 @@ class SquatTracker:
         Calculate the interior angle (in degrees, [0, 180]) between three points
         (a, b, c) where b is the vertex.
         """
-        ax, ay = _validate_point(a, "a")
-        bx, by = _validate_point(b, "b")
-        cx, cy = _validate_point(c, "c")
-
-        bax, bay = ax - bx, ay - by
-        bcx, bcy = cx - bx, cy - by
-
-        if math.hypot(bax, bay) < 1e-9 or math.hypot(bcx, bcy) < 1e-9:
-            raise ValueError("Cannot calculate angle with zero-length (coincident) landmark vectors.")
-
-        dot = bax * bcx + bay * bcy
-        cross = bax * bcy - bay * bcx
-        return math.degrees(math.atan2(abs(cross), dot))
+        return _calculate_angle(a, b, c)
 
     def calculate_torso_lean(self, shoulder: Point2D, hip: Point2D) -> float:
         """
@@ -123,16 +103,7 @@ class SquatTracker:
         to shoulder directly above hip (hip.y > shoulder.y). Horizontal camera flips
         leave the angle invariant.
         """
-        sx, sy = _validate_point(shoulder, "shoulder")
-        hx, hy = _validate_point(hip, "hip")
-
-        dx = sx - hx
-        dy = hy - sy  # positive when shoulder is above hip
-
-        if math.hypot(dx, dy) < 1e-9:
-            raise ValueError("Cannot calculate torso lean when shoulder and hip landmarks coincide.")
-
-        return math.degrees(math.atan2(abs(dx), dy))
+        return _calculate_torso_lean(shoulder, hip)
 
     def _evaluate_side(
         self,
@@ -145,21 +116,19 @@ class SquatTracker:
         side_name: str,
     ) -> tuple[float, float | None] | None:
         """Validate and compute (knee_angle, torso_lean) for one body side, or None if absent/occluded."""
-        landmarks = (hip, knee, ankle)
-        if all(lm is None for lm in landmarks):
+        angle = evaluate_joint_triplet(
+            hip,
+            knee,
+            ankle,
+            visibility=visibility,
+            min_visibility=min_visibility,
+            side_name=side_name,
+            landmark_names="hip, knee, and ankle",
+        )
+        if angle is None:
             return None
-        if any(lm is None for lm in landmarks):
-            raise ValueError(f"{side_name} side requires hip, knee, and ankle landmarks together.")
 
-        if visibility is not None:
-            vis = float(visibility)
-            if not math.isfinite(vis):
-                raise ValueError(f"{side_name}_visibility must be finite, got {visibility}.")
-            if vis < min_visibility:
-                return None
-
-        assert hip is not None and knee is not None and ankle is not None
-        angle = self.calculate_angle(hip, knee, ankle)
+        assert hip is not None
         lean = self.calculate_torso_lean(shoulder, hip) if shoulder is not None else None
         return (angle, lean)
 
@@ -188,13 +157,7 @@ class SquatTracker:
         lean_angle: float | None,
         asymmetry_deg: float | None = None,
     ) -> dict[str, Any]:
-        if self.smoothing_alpha is None or self._smoothed_angle is None:
-            effective_angle = raw_angle
-        else:
-            effective_angle = (
-                self.smoothing_alpha * raw_angle
-                + (1.0 - self.smoothing_alpha) * self._smoothed_angle
-            )
+        effective_angle = smooth_ema(raw_angle, self._smoothed_angle, self.smoothing_alpha)
         self._smoothed_angle = effective_angle
 
         warnings: list[str] = []
@@ -271,7 +234,11 @@ class SquatTracker:
                     self.feedback = "Lock out at the top..."
             else:
                 self._up_streak = 0
-                if effective_angle > 100.0:
+                push_cue_threshold = min(
+                    self.down_angle_threshold + 10.0,
+                    (self.down_angle_threshold + self.up_angle_threshold) / 2.0,
+                )
+                if effective_angle > push_cue_threshold:
                     self.feedback = "Keep pushing!"
                 else:
                     self.feedback = "Good depth! Push up."
