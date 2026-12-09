@@ -66,7 +66,10 @@ class TestSquatTrackerInitAndReset:
             {"lean_angle_threshold": 0.0},
             {"lean_angle_threshold": 180.0},
             {"asymmetry_threshold": 0.0},
+            {"asymmetry_threshold": float("nan")},
+            {"asymmetry_threshold": float("inf")},
             {"min_hold_frames": 0},
+            {"min_hold_frames": True},
             {"smoothing_alpha": 0.0},
             {"smoothing_alpha": 1.2},
         ],
@@ -123,6 +126,8 @@ class TestGeometryCalculations:
             ((float("nan"), 0.0), (0.0, 1.0), (1.0, 1.0)),
             ((0.0, 0.0), (0.0, float("inf")), (1.0, 1.0)),
             ((0.0,), (0.0, 1.0), (1.0, 1.0)),
+            ("12", (0.0, 1.0), (1.0, 1.0)),
+            ((True, 0.0), (0.0, 1.0), (1.0, 1.0)),
         ],
     )
     def test_calculate_angle_rejects_degenerate_or_invalid_points(
@@ -248,6 +253,20 @@ class TestSingleSideRepCounting:
         assert res["posture_warning"] is None
         assert res["reps"] == 1
         assert tracker.rep_history[0]["had_posture_warning"] is True
+
+    def test_custom_down_threshold_above_100_keeps_depth_cue_while_below_threshold(self) -> None:
+        tracker = SquatTracker(down_angle_threshold=110.0, up_angle_threshold=160.0)
+        for angle, expected_feedback in (
+            (165.0, "Ready"),
+            (105.0, "Good depth! Push up."),
+            (108.0, "Good depth! Push up."),
+            (125.0, "Keep pushing!"),
+            (162.0, "Good rep!"),
+        ):
+            _, hip, knee, ankle = _landmarks_for_knee_angle(angle)
+            res = tracker.process_frame(hip, knee, ankle)
+            assert res["feedback"] == expected_feedback
+        assert tracker.rep_count == 1
 
 
 class TestBilateralTrackingAndOcclusion:
